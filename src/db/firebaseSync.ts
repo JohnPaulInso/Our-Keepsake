@@ -429,7 +429,7 @@ class FirebaseSyncManager {
     // Resolve current & previous month photos immediately
     await resolvePhotoBatch(priorityMemories);
 
-    // Stream older months' split photos in background batches without blocking UI
+    // Stream older months' split photos in background batches & merge back into DB
     if (olderMemories.length > 0) {
       setTimeout(async () => {
         const BATCH_SIZE = 12;
@@ -437,8 +437,31 @@ class FirebaseSyncManager {
           const batch = olderMemories.slice(i, i + BATCH_SIZE);
           const changed = await resolvePhotoBatch(batch);
           if (changed) {
+            // (2026-07-13) Merge resolved batch URLs into DB.getFullMemories(); was detached copy
+            const resolvedByDate = new Map(batch.map((m) => [m.dateISO, m]));
+            const nextFull = DB.getFullMemories().map((existing) => {
+              const resolvedMem = resolvedByDate.get(existing.dateISO);
+              if (!resolvedMem) return existing;
+              const nextPhotos = (existing.photos || []).map((ep) => {
+                if (ep.url?.startsWith('split_media://') || ep.posterUrl?.startsWith('split_media://')) {
+                  const mp = resolvedMem.photos?.find((rp) => rp.id === ep.id);
+                  if (mp) {
+                    return {
+                      ...ep,
+                      url: mp.url && !mp.url.startsWith('split_media://') ? mp.url : ep.url,
+                      posterUrl:
+                        mp.posterUrl && !mp.posterUrl.startsWith('split_media://')
+                          ? mp.posterUrl
+                          : ep.posterUrl,
+                    };
+                  }
+                }
+                return ep;
+              });
+              return { ...existing, photos: nextPhotos };
+            });
             this.isApplyingRemoteSnapshot = true;
-            await DB.setMemories(DB.getMemories(), true);
+            await DB.setMemories(nextFull, true);
             this.isApplyingRemoteSnapshot = false;
           }
           await new Promise((r) => setTimeout(r, 60));
@@ -447,13 +470,82 @@ class FirebaseSyncManager {
     }
   }
 
+  // (2026-07-13) On-demand split_media:// resolver for UI cards; was broken img icon
+  resolveMediaUrlById = async (splitUrl: string): Promise<string | null> => {
+    if (!splitUrl || !splitUrl.startsWith('split_media://')) return splitUrl || null;
+    const mediaId = splitUrl.replace('split_media://', '');
+    let resolved = await idbGet<string>(mediaId, 'post_media');
+    if (!resolved && this.db) {
+      try {
+        const photoSnap = await getDoc(doc(this.db, 'couples', 'jp_zea_vault', 'photos', mediaId));
+        if (photoSnap.exists()) {
+          resolved = photoSnap.data()?.dataUrl;
+          if (resolved) {
+            await idbSet(mediaId, resolved, 'post_media');
+          }
+        }
+      } catch {
+        // Ignore
+      }
+    }
+    return resolved || null;
+  };
+
+  // (2026-07-13) Recompress oversized images >700KB before Firestore upload; was skipped
+  private recompressOversizedImage(dataUrl: string): Promise<string> {
+    return new Promise((resolve) => {
+      if (!dataUrl.startsWith('data:image/')) {
+        resolve(dataUrl);
+        return;
+      }
+      try {
+        const img = new Image();
+        img.onload = () => {
+          try {
+            const MAX_DIM = 1100;
+            let { width, height } = img;
+            if (width > MAX_DIM || height > MAX_DIM) {
+              if (width >= height) {
+                height = Math.round((height * MAX_DIM) / width);
+                width = MAX_DIM;
+              } else {
+                width = Math.round((width * MAX_DIM) / height);
+                height = MAX_DIM;
+              }
+            }
+            const canvas = document.createElement('canvas');
+            canvas.width = width;
+            canvas.height = height;
+            const ctx = canvas.getContext('2d');
+            if (!ctx) {
+              resolve(dataUrl);
+              return;
+            }
+            ctx.drawImage(img, 0, 0, width, height);
+            resolve(canvas.toDataURL('image/jpeg', 0.76));
+          } catch {
+            resolve(dataUrl);
+          }
+        };
+        img.onerror = () => resolve(dataUrl);
+        img.src = dataUrl;
+      } catch {
+        resolve(dataUrl);
+      }
+    });
+  }
+
   // (2026-07-13) Split all inline media >4KB so vault doc stays under 1MB; was >80KB only
   private async offloadMediaToSplitDoc(mediaDocId: string, dataUrl: string): Promise<string> {
-    await idbSet(mediaDocId, dataUrl, 'post_media');
-    if (this.db && dataUrl.length < 900000) {
+    let payloadUrl = dataUrl;
+    if (payloadUrl.startsWith('data:image/') && payloadUrl.length > 700000) {
+      payloadUrl = await this.recompressOversizedImage(payloadUrl);
+    }
+    await idbSet(mediaDocId, payloadUrl, 'post_media');
+    if (this.db && payloadUrl.length < 950000) {
       try {
         const mediaRef = doc(this.db, 'couples', 'jp_zea_vault', 'photos', mediaDocId);
-        await setDoc(mediaRef, { id: mediaDocId, dataUrl, updatedAt: Date.now() });
+        await setDoc(mediaRef, { id: mediaDocId, dataUrl: payloadUrl, updatedAt: Date.now() });
       } catch (e) {
         console.warn('[FirebaseSync] Could not upload split media:', mediaDocId, e);
       }

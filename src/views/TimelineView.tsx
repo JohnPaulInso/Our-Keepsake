@@ -33,6 +33,7 @@ import { audioEngine } from '../utils/audioEngine';
 import { CustomDropdown } from '../components/CustomDropdown';
 // (2026-07-13) Import StoryReaderView & ComposerView for stacked edit modal
 import { DB } from '../db/localDb';
+import { syncManager } from '../db/firebaseSync';
 import { StoryReaderView } from './StoryReaderView';
 import { ComposerView } from './ComposerView';
 import { pushModal } from '../utils/modalManager';
@@ -81,6 +82,85 @@ function formatDateWithWeekday(dateInput: string | undefined): string {
     return dateInput;
   }
 }
+
+// (2026-07-13) Resolve split_media & video polaroids reliably in timeline cards; was raw img
+const ReliableTimelineMedia: React.FC<{
+  photo: PolaroidPhoto;
+  fallbackAlt: string;
+  className?: string;
+}> = ({ photo, fallbackAlt, className = 'w-full h-full object-cover' }) => {
+  const [resolvedUrl, setResolvedUrl] = useState<string>(
+    photo.url?.startsWith('split_media://') ? '' : photo.url || ''
+  );
+  const [failed, setFailed] = useState(false);
+  const isVid =
+    photo.mediaType === 'video' ||
+    resolvedUrl.startsWith('data:video/') ||
+    /\.(mp4|webm|mov|m4v|ogg)(\?|$)/i.test(resolvedUrl);
+
+  useEffect(() => {
+    setFailed(false);
+    if (!photo.url) {
+      setResolvedUrl('');
+      return;
+    }
+    if (!photo.url.startsWith('split_media://')) {
+      setResolvedUrl(photo.url);
+      return;
+    }
+    let active = true;
+    syncManager.resolveMediaUrlById(photo.url).then((url) => {
+      if (!active) return;
+      if (url) {
+        setResolvedUrl(url);
+      } else {
+        setFailed(true);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [photo.url]);
+
+  if (!resolvedUrl || failed) {
+    return (
+      <div className="w-full h-full bg-surface-container flex flex-col items-center justify-center gap-1.5 text-outline">
+        <span className="material-symbols-outlined text-[24px] opacity-60">
+          {failed ? 'photo_library' : 'hourglass_top'}
+        </span>
+        <span className="text-[11px] font-medium opacity-75">
+          {failed ? 'Tap to view keepsake' : 'Loading photo...'}
+        </span>
+      </div>
+    );
+  }
+
+  if (isVid) {
+    return (
+      <video
+        src={resolvedUrl}
+        poster={
+          photo.posterUrl && !photo.posterUrl.startsWith('split_media://')
+            ? photo.posterUrl
+            : "data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 9'%3E%3Crect width='16' height='9' fill='%231c1714'/%3E%3C/svg%3E"
+        }
+        muted
+        playsInline
+        preload="metadata"
+        className="w-full h-full object-cover bg-[#1c1714]"
+      />
+    );
+  }
+
+  return (
+    <img
+      className={className}
+      alt={photo.caption || fallbackAlt}
+      src={resolvedUrl}
+      onError={() => setFailed(true)}
+    />
+  );
+};
 
 interface SortableMemoryCardProps {
   memory: KeepsakeMemory;
@@ -172,10 +252,9 @@ const SortableMemoryCard: React.FC<SortableMemoryCardProps> = ({
           className="grid grid-cols-2 gap-space-sm mb-space-md cursor-pointer"
         >
           <div className="relative h-40 rounded-lg overflow-hidden shadow-sm">
-            <img
-              className="w-full h-full object-cover"
-              alt={memory.photos[0].caption || memory.title}
-              src={memory.photos[0].url}
+            <ReliableTimelineMedia
+              photo={memory.photos[0]}
+              fallbackAlt={memory.title}
             />
             {memory.photos[0].tag && (
               <div className="absolute top-2 left-2 px-1.5 py-0.5 rounded-full bg-surface-bright/90 backdrop-blur-md text-primary font-label-md text-label-md shadow-xs">
@@ -209,10 +288,9 @@ const SortableMemoryCard: React.FC<SortableMemoryCardProps> = ({
           onClick={() => onOpenMemory(memory.id)}
           className="relative w-full h-48 rounded-lg overflow-hidden mb-space-md shadow-sm cursor-pointer"
         >
-          <img
-            className="w-full h-full object-cover"
-            alt={memory.photos[0].caption || memory.title}
-            src={memory.photos[0].url}
+          <ReliableTimelineMedia
+            photo={memory.photos[0]}
+            fallbackAlt={memory.title}
           />
           <div className="absolute bottom-2 right-2 px-2 py-1 rounded-full bg-primary/80 backdrop-blur-md text-on-primary font-label-md text-label-md flex items-center gap-1 shadow-sm">
             <span className="material-symbols-outlined text-[14px]">photo_library</span>

@@ -8,6 +8,7 @@ import { formatDuration, formatStandardDate, capitalizeFirstLetters } from '../u
 import { audioEngine } from '../utils/audioEngine';
 // (2026-07-13) Register modals with modalManager for universal back; was none
 import { pushModal } from '../utils/modalManager';
+import { syncManager } from '../db/firebaseSync';
 
 // (2026-07-13) Format long weekday date matching date overlay header; was short
 function formatLongWeekdayDate(dateInput: string | undefined): string {
@@ -88,6 +89,58 @@ export const StoryReaderView: React.FC<StoryReaderViewProps> = ({
           photo.url?.startsWith('data:video/') ||
           /\.(mp4|webm|mov|m4v|ogg)(\?|$)/i.test(photo.url || ''))
     );
+
+  // (2026-07-13) Resolve any split_media:// polaroids on-demand; was broken img icon
+  const [resolvedPhotoMap, setResolvedPhotoMap] = useState<Record<string, string>>({});
+  const [brokenPhotoIds, setBrokenPhotoIds] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    let active = true;
+    const unresolved = (memory.photos || []).filter(
+      (p) => p.url?.startsWith('split_media://') || p.posterUrl?.startsWith('split_media://')
+    );
+    if (unresolved.length === 0) return;
+    Promise.all(
+      unresolved.map(async (p) => {
+        const updates: [string, string][] = [];
+        if (p.url?.startsWith('split_media://')) {
+          const r = await syncManager.resolveMediaUrlById(p.url);
+          if (r) updates.push([p.id, r]);
+        }
+        if (p.posterUrl?.startsWith('split_media://')) {
+          const rp = await syncManager.resolveMediaUrlById(p.posterUrl);
+          if (rp) updates.push([`${p.id}_poster`, rp]);
+        }
+        return updates;
+      })
+    ).then((results) => {
+      if (!active) return;
+      const next: Record<string, string> = {};
+      for (const pairs of results) {
+        for (const [k, v] of pairs) next[k] = v;
+      }
+      if (Object.keys(next).length > 0) {
+        setResolvedPhotoMap((prev) => ({ ...prev, ...next }));
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [memory.id, memory.photos]);
+
+  const getPhotoSrc = (photo: PolaroidPhoto) => {
+    if (photo.url?.startsWith('split_media://')) {
+      return resolvedPhotoMap[photo.id] || '';
+    }
+    return photo.url || '';
+  };
+
+  const getPosterSrc = (photo: PolaroidPhoto) => {
+    if (photo.posterUrl?.startsWith('split_media://')) {
+      return resolvedPhotoMap[`${photo.id}_poster`] || VIDEO_CLEAN_POSTER;
+    }
+    return photo.posterUrl || VIDEO_CLEAN_POSTER;
+  };
 
   const closeLightbox = () => {
     setIsLightboxClosing(true);
@@ -779,7 +832,7 @@ export const StoryReaderView: React.FC<StoryReaderViewProps> = ({
                 ) : (
                   <div className="absolute -top-2 right-8 w-14 h-4 bg-secondary-fixed/70 backdrop-blur-sm rounded-xs rotate-3 shadow-xs" />
                 )}
-                {/* (2026-07-13) Smooth live-photo video polaroid without gray play icon */}
+                {/* (2026-07-13) Smooth live-photo video & auto-healed polaroid frame */}
                 <div
                   className={`w-full rounded-sm overflow-hidden mb-3 shadow-inner relative ${
                     isVideoPolaroid(photo)
@@ -787,30 +840,51 @@ export const StoryReaderView: React.FC<StoryReaderViewProps> = ({
                       : 'aspect-square bg-surface-container'
                   }`}
                 >
-                  {isVideoPolaroid(photo) ? (
-                    <>
-                      <video
-                        src={photo.url}
-                        poster={photo.posterUrl || VIDEO_CLEAN_POSTER}
-                        autoPlay
-                        loop
-                        muted
-                        playsInline
-                        preload="auto"
-                        className="w-full h-auto max-h-[60vh] sm:max-h-[300px] md:max-h-[340px] object-contain pointer-events-none block"
+                  {(() => {
+                    const src = getPhotoSrc(photo);
+                    if (!src || brokenPhotoIds[photo.id]) {
+                      return (
+                        <div className="w-full h-full min-h-[180px] flex flex-col items-center justify-center gap-1.5 text-outline bg-surface-container">
+                          <span className="material-symbols-outlined text-[28px] opacity-60">
+                            {brokenPhotoIds[photo.id] ? 'broken_image' : 'hourglass_top'}
+                          </span>
+                          <span className="text-xs font-medium opacity-75">
+                            {brokenPhotoIds[photo.id] ? 'Photo syncing from device...' : 'Loading keepsake...'}
+                          </span>
+                        </div>
+                      );
+                    }
+                    if (isVideoPolaroid(photo)) {
+                      return (
+                        <>
+                          <video
+                            src={src}
+                            poster={getPosterSrc(photo)}
+                            autoPlay
+                            loop
+                            muted
+                            playsInline
+                            preload="auto"
+                            className="w-full h-auto max-h-[60vh] sm:max-h-[300px] md:max-h-[340px] object-contain pointer-events-none block"
+                          />
+                          <div className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-black/50 backdrop-blur-md text-white/95 text-[10px] font-medium tracking-wider uppercase flex items-center gap-1 pointer-events-none shadow-xs">
+                            <span className="material-symbols-outlined text-[12px]">videocam</span>
+                            <span>Tap to Play</span>
+                          </div>
+                        </>
+                      );
+                    }
+                    return (
+                      <img
+                        className="w-full h-full object-cover"
+                        alt={photo.caption}
+                        src={src}
+                        onError={() =>
+                          setBrokenPhotoIds((prev) => ({ ...prev, [photo.id]: true }))
+                        }
                       />
-                      <div className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-black/50 backdrop-blur-md text-white/95 text-[10px] font-medium tracking-wider uppercase flex items-center gap-1 pointer-events-none shadow-xs">
-                        <span className="material-symbols-outlined text-[12px]">videocam</span>
-                        <span>Tap to Play</span>
-                      </div>
-                    </>
-                  ) : (
-                    <img
-                      className="w-full h-full object-cover"
-                      alt={photo.caption}
-                      src={photo.url}
-                    />
-                  )}
+                    );
+                  })()}
                   {/* (2026-07-13) High-contrast polaroid sorting pill; was dim on dark videos */}
                   {memory.photos.length > 1 && onUpdateMemoryPhotos && (
                     <div
@@ -1101,8 +1175,8 @@ export const StoryReaderView: React.FC<StoryReaderViewProps> = ({
               {isVideoPolaroid(lightboxPhoto) ? (
                 <div className="w-full rounded overflow-hidden bg-[#1c1816] flex items-center justify-center max-h-[68dvh] sm:max-h-[72dvh]">
                   <video
-                    src={lightboxPhoto.url}
-                    poster={lightboxPhoto.posterUrl || VIDEO_CLEAN_POSTER}
+                    src={getPhotoSrc(lightboxPhoto)}
+                    poster={getPosterSrc(lightboxPhoto)}
                     controls
                     autoPlay
                     playsInline
@@ -1112,7 +1186,7 @@ export const StoryReaderView: React.FC<StoryReaderViewProps> = ({
               ) : (
                 <div className="w-full aspect-square rounded overflow-hidden bg-surface-container">
                   <img
-                    src={lightboxPhoto.url}
+                    src={getPhotoSrc(lightboxPhoto)}
                     alt={lightboxPhoto.caption}
                     className="w-full h-full object-cover"
                   />
