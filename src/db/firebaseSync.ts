@@ -264,7 +264,7 @@ class FirebaseSyncManager {
     this.notify();
   }
 
-  // (2026-07-13) Always smart-merge remote snapshot per date without baseline block
+  // (2026-07-13) Two-way merge & auto-push unsynced local memories on pull; was pull only
   pullSnapshot = async (_force = false): Promise<void> => {
     if (!this.db || this.status === 'quota') return;
     try {
@@ -275,12 +275,42 @@ class FirebaseSyncManager {
       if (snap.exists()) {
         const remote = snap.data() as BackupSnapshot & { updatedAt?: number };
         const remoteTime = remote.exportedAt || remote.updatedAt || 0;
+        const remoteMemMap = new Map(
+          (Array.isArray(remote.memories) ? remote.memories : []).map((m) => [m.dateISO, m])
+        );
+
         this.isApplyingRemoteSnapshot = true;
         await this.resolveMediaUrls(remote);
         await DB.restoreSnapshot(remote);
         this.isApplyingRemoteSnapshot = false;
         if (remoteTime > 0) {
           localStorage.setItem('ok_sync_baseline', String(remoteTime));
+        }
+
+        // Check if local device holds newer/additional memories, letters, or notes not yet on cloud
+        const mergedLocal = DB.getFullMemories();
+        const localHasUnsyncedMemories =
+          mergedLocal.length > remoteMemMap.size ||
+          mergedLocal.some((lm) => {
+            const rm = remoteMemMap.get(lm.dateISO);
+            if (!rm) return true;
+            const localBody = (lm.storyBody || '').trim();
+            const remoteBody = (rm.storyBody || '').trim();
+            const localPhotosCount = lm.photos?.length || 0;
+            const remotePhotosCount = rm.photos?.length || 0;
+            return (
+              localBody !== remoteBody ||
+              (lm.title || '').trim() !== (rm.title || '').trim() ||
+              localPhotosCount !== remotePhotosCount
+            );
+          });
+        const localHasMoreLetters =
+          DB.getDigitalLoveLetters().length > (remote.digitalLoveLetters?.length || 0);
+        const localHasMoreNotes =
+          DB.getSecretYearNotes().length > (remote.secretYearNotes?.length || 0);
+
+        if (localHasUnsyncedMemories || localHasMoreLetters || localHasMoreNotes) {
+          this.schedulePush();
         }
       } else {
         const localMemories = DB.getFullMemories();
@@ -322,38 +352,74 @@ class FirebaseSyncManager {
     const priorityMemories = sorted.slice(0, 32);
     const olderMemories = sorted.slice(32);
 
+    const resolveSingleMedia = async (
+      splitUrl: string | undefined,
+      fallbackLocalUrl?: string
+    ): Promise<string | undefined> => {
+      if (!splitUrl || !splitUrl.startsWith('split_media://')) return undefined;
+      const mediaId = splitUrl.replace('split_media://', '');
+      let resolved = await idbGet<string>(mediaId, 'post_media');
+      if (!resolved && fallbackLocalUrl && !fallbackLocalUrl.startsWith('split_media://')) {
+        resolved = fallbackLocalUrl;
+      }
+      if (!resolved && this.db) {
+        try {
+          const photoSnap = await getDoc(doc(this.db, 'couples', 'jp_zea_vault', 'photos', mediaId));
+          if (photoSnap.exists()) {
+            resolved = photoSnap.data()?.dataUrl;
+            if (resolved) {
+              await idbSet(mediaId, resolved, 'post_media');
+            }
+          }
+        } catch {
+          // Ignore
+        }
+      }
+      return resolved;
+    };
+
     const resolvePhotoBatch = async (memoriesBatch: typeof sorted) => {
       let updatedAny = false;
+      const existingAll = DB.getFullMemories();
       for (const mem of memoriesBatch) {
-        if (!Array.isArray(mem.photos)) continue;
-        for (const photo of mem.photos) {
-          if (photo.url?.startsWith('split_media://')) {
-            const mediaId = photo.url.replace('split_media://', '');
-            let resolved = await idbGet<string>(mediaId, 'post_media');
-            if (!resolved) {
-              const existingMem = DB.getMemories().find((m) => m.id === mem.id);
-              const matchedPhoto = existingMem?.photos?.find((p) => p.id === photo.id);
-              if (matchedPhoto?.url && !matchedPhoto.url.startsWith('split_media://')) {
-                resolved = matchedPhoto.url;
-              }
-            }
-            if (!resolved && this.db) {
-              try {
-                const photoSnap = await getDoc(doc(this.db, 'couples', 'jp_zea_vault', 'photos', mediaId));
-                if (photoSnap.exists()) {
-                  resolved = photoSnap.data()?.dataUrl;
-                  if (resolved) {
-                    await idbSet(mediaId, resolved, 'post_media');
-                  }
-                }
-              } catch {
-                // Ignore
-              }
-            }
-            if (resolved) {
-              photo.url = resolved;
+        const existingMem = existingAll.find((m) => m.id === mem.id || m.dateISO === mem.dateISO);
+        if (Array.isArray(mem.photos)) {
+          for (const photo of mem.photos) {
+            const matchedPhoto = existingMem?.photos?.find((p) => p.id === photo.id);
+            const resolvedUrl = await resolveSingleMedia(photo.url, matchedPhoto?.url);
+            if (resolvedUrl) {
+              photo.url = resolvedUrl;
               updatedAny = true;
             }
+            const resolvedPoster = await resolveSingleMedia(photo.posterUrl, matchedPhoto?.posterUrl);
+            if (resolvedPoster) {
+              photo.posterUrl = resolvedPoster;
+              updatedAny = true;
+            }
+          }
+        }
+        if (mem.audioMemo?.url?.startsWith('split_media://')) {
+          const resolvedAudio = await resolveSingleMedia(mem.audioMemo.url, existingMem?.audioMemo?.url);
+          if (resolvedAudio) {
+            mem.audioMemo.url = resolvedAudio;
+            updatedAny = true;
+          }
+        }
+        if (mem.videoCapsule?.url?.startsWith('split_media://')) {
+          const resolvedVid = await resolveSingleMedia(mem.videoCapsule.url, existingMem?.videoCapsule?.url);
+          if (resolvedVid) {
+            mem.videoCapsule.url = resolvedVid;
+            updatedAny = true;
+          }
+        }
+        if (mem.videoCapsule?.thumbnailUrl?.startsWith('split_media://')) {
+          const resolvedThumb = await resolveSingleMedia(
+            mem.videoCapsule.thumbnailUrl,
+            existingMem?.videoCapsule?.thumbnailUrl
+          );
+          if (resolvedThumb) {
+            mem.videoCapsule.thumbnailUrl = resolvedThumb;
+            updatedAny = true;
           }
         }
       }
@@ -381,28 +447,60 @@ class FirebaseSyncManager {
     }
   }
 
-  // (2026-07-13) Split photos > 80KB into subcollection; was root post_media >150k
+  // (2026-07-13) Split all inline media >4KB so vault doc stays under 1MB; was >80KB only
+  private async offloadMediaToSplitDoc(mediaDocId: string, dataUrl: string): Promise<string> {
+    await idbSet(mediaDocId, dataUrl, 'post_media');
+    if (this.db && dataUrl.length < 900000) {
+      try {
+        const mediaRef = doc(this.db, 'couples', 'jp_zea_vault', 'photos', mediaDocId);
+        await setDoc(mediaRef, { id: mediaDocId, dataUrl, updatedAt: Date.now() });
+      } catch (e) {
+        console.warn('[FirebaseSync] Could not upload split media:', mediaDocId, e);
+      }
+    }
+    return `split_media://${mediaDocId}`;
+  }
+
   private async sanitizeSnapshotForFirestore(snapshot: BackupSnapshot): Promise<BackupSnapshot> {
     const cloned: BackupSnapshot = JSON.parse(JSON.stringify(snapshot));
+    // Strip large bundled/inline avatar data URL from root vault doc
+    if (
+      cloned.coupleProfile?.avatarUrl &&
+      cloned.coupleProfile.avatarUrl.startsWith('data:') &&
+      cloned.coupleProfile.avatarUrl.length > 4000
+    ) {
+      cloned.coupleProfile.avatarUrl = '';
+    }
     if (Array.isArray(cloned.memories)) {
       for (const mem of cloned.memories) {
         if (Array.isArray(mem.photos)) {
           for (const photo of mem.photos) {
-            if (photo.url && photo.url.length > 80000) {
-              const mediaDocId = `${mem.id}_${photo.id}`;
-              await idbSet(mediaDocId, photo.url, 'post_media');
-              // (2026-07-13) Guard Firestore 1MB doc limit for large video polaroids
-              if (this.db && photo.url.length < 900000) {
-                try {
-                  const mediaRef = doc(this.db, 'couples', 'jp_zea_vault', 'photos', mediaDocId);
-                  await setDoc(mediaRef, { id: mediaDocId, dataUrl: photo.url, updatedAt: Date.now() });
-                } catch (e) {
-                  console.warn('[FirebaseSync] Could not upload split photo:', e);
-                }
-              }
-              photo.url = `split_media://${mediaDocId}`;
+            if (photo.url && photo.url.startsWith('data:') && photo.url.length > 4000) {
+              photo.url = await this.offloadMediaToSplitDoc(`${mem.id}_${photo.id}`, photo.url);
+            }
+            if (photo.posterUrl && photo.posterUrl.startsWith('data:') && photo.posterUrl.length > 4000) {
+              photo.posterUrl = await this.offloadMediaToSplitDoc(
+                `${mem.id}_${photo.id}_poster`,
+                photo.posterUrl
+              );
             }
           }
+        }
+        if (mem.audioMemo?.url && mem.audioMemo.url.startsWith('data:') && mem.audioMemo.url.length > 4000) {
+          mem.audioMemo.url = await this.offloadMediaToSplitDoc(`${mem.id}_audio`, mem.audioMemo.url);
+        }
+        if (mem.videoCapsule?.url && mem.videoCapsule.url.startsWith('data:') && mem.videoCapsule.url.length > 4000) {
+          mem.videoCapsule.url = await this.offloadMediaToSplitDoc(`${mem.id}_video`, mem.videoCapsule.url);
+        }
+        if (
+          mem.videoCapsule?.thumbnailUrl &&
+          mem.videoCapsule.thumbnailUrl.startsWith('data:') &&
+          mem.videoCapsule.thumbnailUrl.length > 4000
+        ) {
+          mem.videoCapsule.thumbnailUrl = await this.offloadMediaToSplitDoc(
+            `${mem.id}_video_thumb`,
+            mem.videoCapsule.thumbnailUrl
+          );
         }
       }
     }
@@ -440,24 +538,28 @@ class FirebaseSyncManager {
       // (2026-07-13) Set updatedAt timestamp on Firestore vault push vs missing date
       await setDoc(docRef, { ...cloned, updatedAt: Date.now() }, { merge: true });
 
-      // Also update today's automated daily backup in Firestore
-      const todayISO = new Date().toISOString().slice(0, 10);
-      const dailyId = `daily_auto_${todayISO}`;
-      const dailyRecord: DailyBackupRecord = {
-        id: dailyId,
-        dateISO: todayISO,
-        label: `Firestore Auto Daily Backup (${todayISO})`,
-        createdAt: Date.now(),
-        trigger: 'AUTO_DAILY',
-        syncedToFirestore: true,
-        memoriesCount: cloned.memories.length,
-        lettersCount: cloned.digitalLoveLetters?.length || 0,
-        notesCount: cloned.secretYearNotes.length,
-        snapshot: cloned,
-      };
-      const dailyRef = doc(this.db, 'couples', 'jp_zea_vault', 'daily_backups', dailyId);
-      await setDoc(dailyRef, dailyRecord, { merge: true });
-      await DB.upsertDailyBackupRecord(dailyRecord);
+      // (2026-07-13) Isolate daily_backups write so vault sync never fails on backup error
+      try {
+        const todayISO = new Date().toISOString().slice(0, 10);
+        const dailyId = `daily_auto_${todayISO}`;
+        const dailyRecord: DailyBackupRecord = {
+          id: dailyId,
+          dateISO: todayISO,
+          label: `Firestore Auto Daily Backup (${todayISO})`,
+          createdAt: Date.now(),
+          trigger: 'AUTO_DAILY',
+          syncedToFirestore: true,
+          memoriesCount: cloned.memories.length,
+          lettersCount: cloned.digitalLoveLetters?.length || 0,
+          notesCount: cloned.secretYearNotes.length,
+          snapshot: cloned,
+        };
+        const dailyRef = doc(this.db, 'couples', 'jp_zea_vault', 'daily_backups', dailyId);
+        await setDoc(dailyRef, dailyRecord, { merge: true });
+        await DB.upsertDailyBackupRecord(dailyRecord);
+      } catch (backupErr) {
+        console.warn('[FirebaseSync] Daily backup write skipped:', backupErr);
+      }
 
       localStorage.setItem('ok_sync_baseline', String(snapshot.exportedAt));
       this.status = 'cloud-live';
