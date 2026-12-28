@@ -37,8 +37,10 @@
 
     <!-- Permissions -->
 
-    <!-- (2026-07-13) Add network state permissions for Firestore; was INTERNET only -->
+    <!-- (2026-07-13) Add notification & legacy storage permissions for export; was net only -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
 </manifest>

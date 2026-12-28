@@ -1028,17 +1028,55 @@ class LocalDatabase {
 
 export const DB = new LocalDatabase();
 
-export function exportJSONSnapshot(snapshot: BackupSnapshot) {
-  const jsonStr = JSON.stringify(snapshot, null, 2);
-  const blob = new Blob([jsonStr], { type: 'application/json' });
+// (2026-07-13) Export to Downloads/Our Keepsake with push notif on APK; was blob click only
+interface NativeExportBridge {
+  saveAndNotifyExport: (filename: string, mimeType: string, content: string) => string;
+  openDownloadsFolder: () => void;
+}
+
+function triggerExportDownload(filename: string, mimeType: string, content: string) {
+  const win = window as unknown as { KeepsakeNativeExport?: NativeExportBridge };
+  if (win.KeepsakeNativeExport && typeof win.KeepsakeNativeExport.saveAndNotifyExport === 'function') {
+    const result = win.KeepsakeNativeExport.saveAndNotifyExport(filename, mimeType, content);
+    if (result && !result.startsWith('ERROR:')) {
+      return;
+    }
+  }
+
+  const blob = new Blob([content], { type: mimeType });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `our-keepsake-jp-zea-backup-${new Date().toISOString().slice(0, 10)}.json`;
+  a.download = filename;
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
+
+  if (typeof Notification !== 'undefined') {
+    const showWebNotif = () => {
+      try {
+        new Notification('Keepsake Backup Exported', {
+          body: `Downloaded ${filename} to your Downloads folder.`,
+        });
+      } catch {
+        // Ignore browser notification errors
+      }
+    };
+    if (Notification.permission === 'granted') {
+      showWebNotif();
+    } else if (Notification.permission !== 'denied') {
+      Notification.requestPermission().then((perm) => {
+        if (perm === 'granted') showWebNotif();
+      }).catch(() => {});
+    }
+  }
+}
+
+export function exportJSONSnapshot(snapshot: BackupSnapshot) {
+  const jsonStr = JSON.stringify(snapshot, null, 2);
+  const filename = `our-keepsake-jp-zea-backup-${new Date().toISOString().slice(0, 10)}.json`;
+  triggerExportDownload(filename, 'application/json', jsonStr);
 }
 
 export function exportCSVSnapshot(snapshot: BackupSnapshot) {
@@ -1073,15 +1111,8 @@ export function exportCSVSnapshot(snapshot: BackupSnapshot) {
       .join(',')
   );
   const csvContent = [headers.join(','), ...rows].join('\n');
-  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `our-keepsake-jp-zea-memories-${new Date().toISOString().slice(0, 10)}.csv`;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  const filename = `our-keepsake-jp-zea-memories-${new Date().toISOString().slice(0, 10)}.csv`;
+  triggerExportDownload(filename, 'text/csv;charset=utf-8;', csvContent);
 }
 
 export async function exportBothJSONandCSV(snapshot: BackupSnapshot) {
