@@ -535,6 +535,50 @@ class FirebaseSyncManager {
     });
   }
 
+  // (2026-07-13) Generate tiny ~2KB 96px sample thumbnail for instant polaroid previews
+  private createMicroThumbnail(dataUrl: string): Promise<string | undefined> {
+    return new Promise((resolve) => {
+      if (!dataUrl.startsWith('data:image/')) {
+        resolve(undefined);
+        return;
+      }
+      try {
+        const img = new Image();
+        img.onload = () => {
+          try {
+            const MAX_DIM = 96;
+            let { width, height } = img;
+            if (width > MAX_DIM || height > MAX_DIM) {
+              if (width >= height) {
+                height = Math.round((height * MAX_DIM) / width);
+                width = MAX_DIM;
+              } else {
+                width = Math.round((width * MAX_DIM) / height);
+                height = MAX_DIM;
+              }
+            }
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.max(1, width);
+            canvas.height = Math.max(1, height);
+            const ctx = canvas.getContext('2d');
+            if (!ctx) {
+              resolve(undefined);
+              return;
+            }
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            resolve(canvas.toDataURL('image/jpeg', 0.55));
+          } catch {
+            resolve(undefined);
+          }
+        };
+        img.onerror = () => resolve(undefined);
+        img.src = dataUrl;
+      } catch {
+        resolve(undefined);
+      }
+    });
+  }
+
   // (2026-07-13) Split all inline media >4KB so vault doc stays under 1MB; was >80KB only
   private async offloadMediaToSplitDoc(mediaDocId: string, dataUrl: string): Promise<string> {
     let payloadUrl = dataUrl;
@@ -568,9 +612,21 @@ class FirebaseSyncManager {
         if (Array.isArray(mem.photos)) {
           for (const photo of mem.photos) {
             if (photo.url && photo.url.startsWith('data:') && photo.url.length > 4000) {
+              if (!photo.thumbUrl && photo.url.startsWith('data:image/')) {
+                const thumb = await this.createMicroThumbnail(photo.url);
+                if (thumb && thumb.length < 3500) {
+                  photo.thumbUrl = thumb;
+                }
+              }
               photo.url = await this.offloadMediaToSplitDoc(`${mem.id}_${photo.id}`, photo.url);
             }
             if (photo.posterUrl && photo.posterUrl.startsWith('data:') && photo.posterUrl.length > 4000) {
+              if (!photo.thumbUrl) {
+                const thumb = await this.createMicroThumbnail(photo.posterUrl);
+                if (thumb && thumb.length < 3500) {
+                  photo.thumbUrl = thumb;
+                }
+              }
               photo.posterUrl = await this.offloadMediaToSplitDoc(
                 `${mem.id}_${photo.id}_poster`,
                 photo.posterUrl

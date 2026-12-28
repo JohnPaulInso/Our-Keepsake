@@ -9,6 +9,7 @@ import { audioEngine } from '../utils/audioEngine';
 // (2026-07-13) Register modals with modalManager for universal back; was none
 import { pushModal } from '../utils/modalManager';
 import { syncManager } from '../db/firebaseSync';
+import { COUPLE_AVATAR_URL } from '../data/seedMemories';
 
 // (2026-07-13) Format long weekday date matching date overlay header; was short
 function formatLongWeekdayDate(dateInput: string | undefined): string {
@@ -843,14 +844,29 @@ export const StoryReaderView: React.FC<StoryReaderViewProps> = ({
                   {(() => {
                     const src = getPhotoSrc(photo);
                     if (!src || brokenPhotoIds[photo.id]) {
+                      if (photo.thumbUrl) {
+                        return (
+                          <img
+                            className="w-full h-full object-cover blur-[1px] scale-[1.02]"
+                            alt={photo.caption}
+                            src={photo.thumbUrl}
+                          />
+                        );
+                      }
                       return (
-                        <div className="w-full h-full min-h-[180px] flex flex-col items-center justify-center gap-1.5 text-outline bg-surface-container">
-                          <span className="material-symbols-outlined text-[28px] opacity-60">
-                            {brokenPhotoIds[photo.id] ? 'broken_image' : 'hourglass_top'}
-                          </span>
-                          <span className="text-xs font-medium opacity-75">
-                            {brokenPhotoIds[photo.id] ? 'Photo syncing from device...' : 'Loading keepsake...'}
-                          </span>
+                        <div className="w-full h-full min-h-[180px] bg-gradient-to-br from-[#f3ece4] via-[#ede2d5] to-[#e4d5c4] flex items-center justify-center">
+                          <div className="bg-white p-2 pb-4 rounded shadow-md -rotate-2 border border-[#ded2c4] w-28 sm:w-32 flex flex-col items-center">
+                            <div className="w-full aspect-square rounded-[2px] overflow-hidden bg-[#f7f2ec]">
+                              <img
+                                src={COUPLE_AVATAR_URL}
+                                alt="Keepsake sample thumbnail"
+                                className="w-full h-full object-cover opacity-90"
+                              />
+                            </div>
+                            <span className="mt-1.5 font-serif italic text-[9px] text-[#7c6252] truncate max-w-full">
+                              {photo.caption || 'with my bb bambam'}
+                            </span>
+                          </div>
                         </div>
                       );
                     }

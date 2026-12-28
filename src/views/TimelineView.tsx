@@ -34,6 +34,7 @@ import { CustomDropdown } from '../components/CustomDropdown';
 // (2026-07-13) Import StoryReaderView & ComposerView for stacked edit modal
 import { DB } from '../db/localDb';
 import { syncManager } from '../db/firebaseSync';
+import { COUPLE_AVATAR_URL } from '../data/seedMemories';
 import { StoryReaderView } from './StoryReaderView';
 import { ComposerView } from './ComposerView';
 import { pushModal } from '../utils/modalManager';
@@ -122,15 +123,31 @@ const ReliableTimelineMedia: React.FC<{
     };
   }, [photo.url]);
 
+  // (2026-07-13) Render specific thumbUrl or vintage sample thumbnail; was text box
   if (!resolvedUrl || failed) {
+    if (photo.thumbUrl) {
+      return (
+        <img
+          className={`${className} blur-[1px] scale-[1.02]`}
+          alt={photo.caption || fallbackAlt}
+          src={photo.thumbUrl}
+        />
+      );
+    }
     return (
-      <div className="w-full h-full bg-surface-container flex flex-col items-center justify-center gap-1.5 text-outline">
-        <span className="material-symbols-outlined text-[24px] opacity-60">
-          {failed ? 'photo_library' : 'hourglass_top'}
-        </span>
-        <span className="text-[11px] font-medium opacity-75">
-          {failed ? 'Tap to view keepsake' : 'Loading photo...'}
-        </span>
+      <div className="w-full h-full bg-gradient-to-br from-[#f3ece4] via-[#ede2d5] to-[#e4d5c4] flex items-center justify-center relative overflow-hidden">
+        <div className="bg-white p-1.5 pb-3.5 rounded shadow-md -rotate-2 border border-[#ded2c4] w-24 sm:w-28 flex flex-col items-center">
+          <div className="w-full aspect-square rounded-[2px] overflow-hidden bg-[#f7f2ec]">
+            <img
+              src={COUPLE_AVATAR_URL}
+              alt="Keepsake sample thumbnail"
+              className="w-full h-full object-cover opacity-90"
+            />
+          </div>
+          <span className="mt-1 font-serif italic text-[8px] text-[#7c6252] truncate max-w-full">
+            {photo.caption || 'with my bb bambam'}
+          </span>
+        </div>
       </div>
     );
   }

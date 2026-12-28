@@ -3,7 +3,7 @@ export type MemoryCategory = 'EVENT' | 'VOICE_MEMO' | 'PHOTO' | 'VIDEO' | 'ANNIV
 // (2026-07-13) Add BURGUNDY indicator for milestone & ROSE for intimacy; was 3 dots
 export type DotIndicator = 'GOLD' | 'MOCHA' | 'ROSE' | 'BURGUNDY';
 
-// (2026-07-13) Support video polaroids & poster thumbnail; was image only
+// (2026-07-13) Add thumbUrl sample thumbnail for instant polaroids; was url only
 export interface PolaroidPhoto {
   id: string;
   url: string;
@@ -12,6 +12,7 @@ export interface PolaroidPhoto {
   tag?: string;
   mediaType?: 'image' | 'video';
   posterUrl?: string;
+  thumbUrl?: string;
 }
 
 export interface AudioMemo {
