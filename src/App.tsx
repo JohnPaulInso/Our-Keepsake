@@ -449,14 +449,23 @@ export const App: React.FC = () => {
     };
   }, [handleUniversalBack]);
 
-  // (2026-07-13) Suppress synchronized toast; was addToast on refresh
-  const triggerInAppRefresh = useCallback(() => {
+  // (2026-07-13) Force two-way cloud sync on refresh & report status; was pull only
+  const triggerInAppRefresh = useCallback(async () => {
     setIsSkeletonRefreshing(true);
-    syncManager.pullSnapshot();
-    setTimeout(() => {
-      setIsSkeletonRefreshing(false);
-    }, 650);
-  }, []);
+    try {
+      await syncManager.pullSnapshot(true);
+      const st = syncManager.getStatus();
+      if (st.lastError) {
+        addToast(`Sync error: ${st.lastError.slice(0, 90)}`, 'danger');
+      } else {
+        addToast(`Cloud synced (${DB.getFullMemories().length} memories)!`, 'success');
+      }
+    } finally {
+      setTimeout(() => {
+        setIsSkeletonRefreshing(false);
+      }, 350);
+    }
+  }, [addToast]);
 
   // Touch pull-to-refresh handlers
   const handleTouchStart = (e: React.TouchEvent) => {

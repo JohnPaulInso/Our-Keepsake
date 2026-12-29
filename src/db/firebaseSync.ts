@@ -51,12 +51,38 @@ class FirebaseSyncManager {
   private isApplyingRemoteSnapshot = false;
   private debounceTimer: number | null = null;
   private status: SyncStatus = 'local-ready';
+  private lastError: string | null = null;
   private userEmail: string | null = null;
   private activeProjectId: string | null = null;
   private listeners: Set<() => void> = new Set();
+  private uploadedMediaIds: Set<string> = new Set();
 
   constructor() {
+    try {
+      const raw = localStorage.getItem('ok_uploaded_media_ids');
+      if (raw) {
+        const arr = JSON.parse(raw);
+        if (Array.isArray(arr)) {
+          arr.forEach((id) => typeof id === 'string' && this.uploadedMediaIds.add(id));
+        }
+      }
+    } catch {
+      // Ignore
+    }
     this.initFirebaseIfConfigured();
+  }
+
+  private markMediaUploaded(mediaDocId: string) {
+    if (this.uploadedMediaIds.has(mediaDocId)) return;
+    this.uploadedMediaIds.add(mediaDocId);
+    try {
+      localStorage.setItem(
+        'ok_uploaded_media_ids',
+        JSON.stringify(Array.from(this.uploadedMediaIds).slice(-1500))
+      );
+    } catch {
+      // Ignore
+    }
   }
 
   subscribe(cb: () => void): () => void {
@@ -73,6 +99,7 @@ class FirebaseSyncManager {
   getStatus() {
     return {
       status: this.status,
+      lastError: this.lastError,
       userEmail: this.userEmail,
       isCloudConfigured: Boolean(this.db),
       projectId: this.activeProjectId,
@@ -310,7 +337,11 @@ class FirebaseSyncManager {
           DB.getSecretYearNotes().length > (remote.secretYearNotes?.length || 0);
 
         if (localHasUnsyncedMemories || localHasMoreLetters || localHasMoreNotes) {
-          this.schedulePush();
+          if (_force) {
+            await this.pushSnapshot();
+          } else {
+            this.schedulePush();
+          }
         }
       } else {
         const localMemories = DB.getFullMemories();
@@ -318,11 +349,13 @@ class FirebaseSyncManager {
           await this.pushSnapshot();
         }
       }
+      this.lastError = null;
       this.status = 'cloud-live';
       this.notify();
     } catch (err: unknown) {
-      // (2026-07-13) Surface permission-denied for Firestore rules; was silent local fallback
-      const msg = String((err as { code?: string })?.code || err);
+      // (2026-07-13) Surface exact sync error message; was silent local fallback
+      const msg = String((err as { message?: string; code?: string })?.message || (err as { code?: string })?.code || err);
+      this.lastError = msg;
       console.error('[FirebaseSync] pullSnapshot error:', err);
       if (msg.includes('resource-exhausted') || msg.includes('quota')) {
         this.status = 'quota';
@@ -579,22 +612,37 @@ class FirebaseSyncManager {
     });
   }
 
-  // (2026-07-13) Split all inline media >4KB so vault doc stays under 1MB; was >80KB only
+  // (2026-07-13) Queue new split media for background upload & never re-upload existing
+  private pendingMediaUploads: Array<{ id: string; dataUrl: string }> = [];
+
   private async offloadMediaToSplitDoc(mediaDocId: string, dataUrl: string): Promise<string> {
     let payloadUrl = dataUrl;
     if (payloadUrl.startsWith('data:image/') && payloadUrl.length > 700000) {
       payloadUrl = await this.recompressOversizedImage(payloadUrl);
     }
     await idbSet(mediaDocId, payloadUrl, 'post_media');
-    if (this.db && payloadUrl.length < 950000) {
-      try {
-        const mediaRef = doc(this.db, 'couples', 'jp_zea_vault', 'photos', mediaDocId);
-        await setDoc(mediaRef, { id: mediaDocId, dataUrl: payloadUrl, updatedAt: Date.now() });
-      } catch (e) {
-        console.warn('[FirebaseSync] Could not upload split media:', mediaDocId, e);
-      }
+    if (this.db && payloadUrl.length < 950000 && !this.uploadedMediaIds.has(mediaDocId)) {
+      this.pendingMediaUploads.push({ id: mediaDocId, dataUrl: payloadUrl });
     }
     return `split_media://${mediaDocId}`;
+  }
+
+  private flushPendingMediaUploadsInBackground(): void {
+    if (!this.db || this.pendingMediaUploads.length === 0) return;
+    const queue = this.pendingMediaUploads.splice(0, this.pendingMediaUploads.length);
+    const dbRef = this.db;
+    setTimeout(async () => {
+      for (const item of queue) {
+        if (this.uploadedMediaIds.has(item.id)) continue;
+        try {
+          const mediaRef = doc(dbRef, 'couples', 'jp_zea_vault', 'photos', item.id);
+          await setDoc(mediaRef, { id: item.id, dataUrl: item.dataUrl, updatedAt: Date.now() });
+          this.markMediaUploaded(item.id);
+        } catch (e) {
+          console.warn('[FirebaseSync] Background split media upload failed:', item.id, e);
+        }
+      }
+    }, 150);
   }
 
   private async sanitizeSnapshotForFirestore(snapshot: BackupSnapshot): Promise<BackupSnapshot> {
@@ -652,10 +700,21 @@ class FirebaseSyncManager {
         }
       }
     }
+
+    // (2026-07-13) Hard 850KB safety guard: strip inline thumbUrls if root doc gets large
+    if (JSON.stringify(cloned).length > 850000 && Array.isArray(cloned.memories)) {
+      for (const mem of cloned.memories) {
+        if (Array.isArray(mem.photos)) {
+          for (const photo of mem.photos) {
+            delete photo.thumbUrl;
+          }
+        }
+      }
+    }
     return cloned;
   }
 
-  // (2026-07-13) Fetch & merge remote doc before push so 2 open devices never clobber
+  // (2026-07-13) Fast 1-write root vault sync + background upload of new split photos
   async pushSnapshot(): Promise<void> {
     if (!this.db || this.isSyncing || this.isApplyingRemoteSnapshot || this.status === 'quota') {
       return;
@@ -683,8 +742,9 @@ class FirebaseSyncManager {
       const snapshot = DB.createSnapshot();
       const cloned = await this.sanitizeSnapshotForFirestore(snapshot);
 
-      // (2026-07-13) Set updatedAt timestamp on Firestore vault push vs missing date
+      // (2026-07-13) Single atomic write for entire journal; background media uploads follow
       await setDoc(docRef, { ...cloned, updatedAt: Date.now() }, { merge: true });
+      this.flushPendingMediaUploadsInBackground();
 
       // (2026-07-13) Isolate daily_backups write so vault sync never fails on backup error
       try {
@@ -710,10 +770,12 @@ class FirebaseSyncManager {
       }
 
       localStorage.setItem('ok_sync_baseline', String(snapshot.exportedAt));
+      this.lastError = null;
       this.status = 'cloud-live';
     } catch (err: unknown) {
-      // (2026-07-13) Surface permission-denied on push error; was silent fallback
-      const msg = String((err as { code?: string })?.code || err);
+      // (2026-07-13) Capture exact Firestore push error; was silent local-ready
+      const msg = String((err as { message?: string; code?: string })?.message || (err as { code?: string })?.code || err);
+      this.lastError = msg;
       console.error('[FirebaseSync] pushSnapshot error:', err);
       if (msg.includes('resource-exhausted') || msg.includes('quota')) {
         this.status = 'quota';
