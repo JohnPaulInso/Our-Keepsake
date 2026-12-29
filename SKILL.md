@@ -304,3 +304,33 @@ Vite 7 with the React Vite plugin for bundling and development
 TSX for running the TypeScript server directly in Node.js
 TypeScript 5.9 compiler for type checking
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+DA 
+
+farmer easy ui ux 
+ must have weight image screenshot
+da consolidation hub must have proof with premum / standard / grading
+
+weight 
+
+
+FARMERS NEED CASH IMMEDIATELY / MERON PAUTANG ACPC
+farmers must have kyc if theyre capable of paying for approval of microloans
+
