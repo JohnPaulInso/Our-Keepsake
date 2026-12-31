@@ -1,15 +1,19 @@
 // (2026-07-13) Connect Our Keepsake Firebase config & Analytics vs unconfigured
 import { initializeApp, FirebaseApp, getApps } from 'firebase/app';
 import { getAnalytics, isSupported as isAnalyticsSupported } from 'firebase/analytics';
+// (2026-07-13) Use multi-tab persistentLocalCache & getDocFromServer; was deprecated API
 import {
   getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
   doc,
   collection,
   setDoc,
   getDoc,
+  getDocFromServer,
   deleteDoc,
   onSnapshot,
-  enableIndexedDbPersistence,
   Firestore,
   Unsubscribe,
 } from 'firebase/firestore';
@@ -49,6 +53,10 @@ class FirebaseSyncManager {
   private unsubscribeDailyBackups: Unsubscribe | null = null;
   private isSyncing = false;
   private isApplyingRemoteSnapshot = false;
+  // (2026-07-13) Queue live remote snapshots during push; was silently dropped
+  private pendingRemoteSnapshot: (BackupSnapshot & { updatedAt?: number }) | null = null;
+  private lastVisibilityPullAt = 0;
+  private lifecycleBound = false;
   private debounceTimer: number | null = null;
   private status: SyncStatus = 'local-ready';
   private lastError: string | null = null;
@@ -188,7 +196,16 @@ class FirebaseSyncManager {
         })
         .catch(() => {});
 
-      this.db = getFirestore(this.app);
+      // (2026-07-13) Multi-tab Firestore cache prevents localhost stale lock; was single-tab
+      try {
+        this.db = initializeFirestore(this.app, {
+          localCache: persistentLocalCache({
+            tabManager: persistentMultipleTabManager(),
+          }),
+        });
+      } catch {
+        this.db = getFirestore(this.app);
+      }
       this.auth = getAuth(this.app);
       // (2026-07-13) Fix APK initial sync & auth state; was unawaited anon login
       if (this.auth && !this.auth.currentUser) {
@@ -199,18 +216,13 @@ class FirebaseSyncManager {
         }
       }
 
-      try {
-        await enableIndexedDbPersistence(this.db);
-      } catch {
-        // Multi-tab or unsupported WebView fallback
-      }
-
       await DB.ready;
-      // (2026-07-13) Pull remote on boot without auto-pushing stale local state
-      setTimeout(async () => {
-        await this.pullSnapshot(true);
-        this.startRealtimeListener();
-      }, 650);
+      // (2026-07-13) Start live listener immediately & pull from server; was delayed behind pull
+      this.startRealtimeListener();
+      this.bindLifecycleListeners();
+      setTimeout(() => {
+        this.pullSnapshot(true);
+      }, 250);
 
       setTimeout(() => {
         this.startDailyBackupsListener();
@@ -291,14 +303,44 @@ class FirebaseSyncManager {
     this.notify();
   }
 
-  // (2026-07-13) Two-way merge & auto-push unsynced local memories on pull; was pull only
+  // (2026-07-13) Re-pull from server on tab focus/online; was never refreshed on focus
+  private bindLifecycleListeners(): void {
+    if (this.lifecycleBound || typeof window === 'undefined') return;
+    this.lifecycleBound = true;
+    window.addEventListener('online', () => {
+      if (this.db && this.status !== 'quota') {
+        this.startRealtimeListener();
+        this.pullSnapshot(true);
+      }
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && this.db && this.status !== 'quota') {
+        const now = Date.now();
+        if (now - this.lastVisibilityPullAt > 15000) {
+          this.lastVisibilityPullAt = now;
+          this.pullSnapshot(true);
+        }
+      }
+    });
+  }
+
+  // (2026-07-13) Force server fetch & instant text apply before media; was cache-prone getDoc
   pullSnapshot = async (_force = false): Promise<void> => {
     if (!this.db || this.status === 'quota') return;
     try {
       this.status = 'syncing';
       this.notify();
       const docRef = doc(this.db, 'couples', 'jp_zea_vault');
-      const snap = await getDoc(docRef);
+      let snap;
+      if (_force) {
+        try {
+          snap = await getDocFromServer(docRef);
+        } catch {
+          snap = await getDoc(docRef);
+        }
+      } else {
+        snap = await getDoc(docRef);
+      }
       if (snap.exists()) {
         const remote = snap.data() as BackupSnapshot & { updatedAt?: number };
         const remoteTime = remote.exportedAt || remote.updatedAt || 0;
@@ -307,9 +349,13 @@ class FirebaseSyncManager {
         );
 
         this.isApplyingRemoteSnapshot = true;
-        await this.resolveMediaUrls(remote);
         await DB.restoreSnapshot(remote);
         this.isApplyingRemoteSnapshot = false;
+        void this.resolveMediaUrls(remote).then(async () => {
+          this.isApplyingRemoteSnapshot = true;
+          await DB.restoreSnapshot(remote);
+          this.isApplyingRemoteSnapshot = false;
+        });
         if (remoteTime > 0) {
           localStorage.setItem('ok_sync_baseline', String(remoteTime));
         }
@@ -846,6 +892,12 @@ class FirebaseSyncManager {
     } finally {
       this.isSyncing = false;
       this.notify();
+      // (2026-07-13) Apply any live snapshot queued during push; was dropped
+      if (this.pendingRemoteSnapshot) {
+        const queued = this.pendingRemoteSnapshot;
+        this.pendingRemoteSnapshot = null;
+        this.applyIncomingRealtimeSnapshot(queued);
+      }
     }
   }
 
@@ -913,6 +965,26 @@ class FirebaseSyncManager {
     );
   }
 
+  // (2026-07-13) Apply live snapshot text instantly then resolve media; was media-blocked
+  private async applyIncomingRealtimeSnapshot(
+    data: BackupSnapshot & { updatedAt?: number }
+  ): Promise<void> {
+    const remoteTime = data.exportedAt || data.updatedAt || 0;
+    this.isApplyingRemoteSnapshot = true;
+    await DB.restoreSnapshot(data);
+    if (remoteTime > 0) {
+      localStorage.setItem('ok_sync_baseline', String(remoteTime));
+    }
+    this.isApplyingRemoteSnapshot = false;
+    this.status = 'cloud-live';
+    this.notify();
+    void this.resolveMediaUrls(data).then(async () => {
+      this.isApplyingRemoteSnapshot = true;
+      await DB.restoreSnapshot(data);
+      this.isApplyingRemoteSnapshot = false;
+    });
+  }
+
   startRealtimeListener(): void {
     if (!this.db || this.status === 'quota') return;
     this.stopRealtimeListener();
@@ -920,18 +992,14 @@ class FirebaseSyncManager {
     this.unsubscribeSnapshot = onSnapshot(
       docRef,
       async (snap) => {
-        // (2026-07-13) Smart-merge live remote snapshot per date across active devices
-        if (!snap.exists() || this.isSyncing || snap.metadata.hasPendingWrites) return;
+        // (2026-07-13) Queue live snapshots arriving mid-push instead of dropping them
+        if (!snap.exists() || snap.metadata.hasPendingWrites) return;
         const data = snap.data() as BackupSnapshot & { updatedAt?: number };
-        const remoteTime = data.exportedAt || data.updatedAt || 0;
-
-        this.isApplyingRemoteSnapshot = true;
-        await this.resolveMediaUrls(data);
-        await DB.restoreSnapshot(data);
-        if (remoteTime > 0) {
-          localStorage.setItem('ok_sync_baseline', String(remoteTime));
+        if (this.isSyncing) {
+          this.pendingRemoteSnapshot = data;
+          return;
         }
-        this.isApplyingRemoteSnapshot = false;
+        await this.applyIncomingRealtimeSnapshot(data);
       },
       (err) => {
         if (String(err?.code || err).includes('resource-exhausted')) {
@@ -956,3 +1024,10 @@ class FirebaseSyncManager {
 }
 
 export const syncManager = new FirebaseSyncManager();
+
+// (2026-07-13) Clean up live Firestore listeners on Vite HMR reload; was leaking
+if (import.meta.hot) {
+  import.meta.hot.dispose(() => {
+    syncManager.stopRealtimeListener();
+  });
+}
