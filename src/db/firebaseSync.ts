@@ -524,7 +524,59 @@ class FirebaseSyncManager {
     return resolved || null;
   };
 
-  // (2026-07-13) Recompress oversized images >700KB before Firestore upload; was skipped
+  // (2026-07-13) Real-time onSnapshot watcher for split_media:// photos; was one-shot getDoc
+  watchMediaUrlById = (
+    splitUrl: string,
+    onResolved: (dataUrl: string) => void
+  ): (() => void) => {
+    if (!splitUrl || !splitUrl.startsWith('split_media://')) {
+      if (splitUrl) onResolved(splitUrl);
+      return () => {};
+    }
+    const mediaId = splitUrl.replace('split_media://', '');
+    let cancelled = false;
+    let unsub: Unsubscribe | null = null;
+
+    idbGet<string>(mediaId, 'post_media').then((cached) => {
+      if (cancelled) return;
+      if (cached) {
+        onResolved(cached);
+        return;
+      }
+      if (!this.db) return;
+      const mediaRef = doc(this.db, 'couples', 'jp_zea_vault', 'photos', mediaId);
+      unsub = onSnapshot(
+        mediaRef,
+        (snap) => {
+          if (cancelled) return;
+          if (snap.exists()) {
+            const url = snap.data()?.dataUrl as string | undefined;
+            if (url) {
+              idbSet(mediaId, url, 'post_media');
+              onResolved(url);
+              if (unsub) {
+                unsub();
+                unsub = null;
+              }
+            }
+          }
+        },
+        () => {
+          // Ignore snapshot listener error
+        }
+      );
+    });
+
+    return () => {
+      cancelled = true;
+      if (unsub) {
+        unsub();
+        unsub = null;
+      }
+    };
+  };
+
+  // (2026-07-13) Recompress only >820KB images at 1400px 0.86 HD; was 1100px 0.76
   private recompressOversizedImage(dataUrl: string): Promise<string> {
     return new Promise((resolve) => {
       if (!dataUrl.startsWith('data:image/')) {
@@ -535,7 +587,7 @@ class FirebaseSyncManager {
         const img = new Image();
         img.onload = () => {
           try {
-            const MAX_DIM = 1100;
+            const MAX_DIM = 1400;
             let { width, height } = img;
             if (width > MAX_DIM || height > MAX_DIM) {
               if (width >= height) {
@@ -554,8 +606,10 @@ class FirebaseSyncManager {
               resolve(dataUrl);
               return;
             }
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = 'high';
             ctx.drawImage(img, 0, 0, width, height);
-            resolve(canvas.toDataURL('image/jpeg', 0.76));
+            resolve(canvas.toDataURL('image/jpeg', 0.86));
           } catch {
             resolve(dataUrl);
           }
@@ -617,7 +671,7 @@ class FirebaseSyncManager {
 
   private async offloadMediaToSplitDoc(mediaDocId: string, dataUrl: string): Promise<string> {
     let payloadUrl = dataUrl;
-    if (payloadUrl.startsWith('data:image/') && payloadUrl.length > 700000) {
+    if (payloadUrl.startsWith('data:image/') && payloadUrl.length > 820000) {
       payloadUrl = await this.recompressOversizedImage(payloadUrl);
     }
     await idbSet(mediaDocId, payloadUrl, 'post_media');
@@ -627,22 +681,27 @@ class FirebaseSyncManager {
     return `split_media://${mediaDocId}`;
   }
 
-  private flushPendingMediaUploadsInBackground(): void {
+  // (2026-07-13) Upload new split photos in parallel BEFORE vault doc write; was after write
+  private async flushPendingMediaUploadsNow(): Promise<void> {
     if (!this.db || this.pendingMediaUploads.length === 0) return;
     const queue = this.pendingMediaUploads.splice(0, this.pendingMediaUploads.length);
     const dbRef = this.db;
-    setTimeout(async () => {
-      for (const item of queue) {
-        if (this.uploadedMediaIds.has(item.id)) continue;
-        try {
-          const mediaRef = doc(dbRef, 'couples', 'jp_zea_vault', 'photos', item.id);
-          await setDoc(mediaRef, { id: item.id, dataUrl: item.dataUrl, updatedAt: Date.now() });
-          this.markMediaUploaded(item.id);
-        } catch (e) {
-          console.warn('[FirebaseSync] Background split media upload failed:', item.id, e);
-        }
-      }
-    }, 150);
+    const CONCURRENCY = 4;
+    for (let i = 0; i < queue.length; i += CONCURRENCY) {
+      const slice = queue.slice(i, i + CONCURRENCY);
+      await Promise.all(
+        slice.map(async (item) => {
+          if (this.uploadedMediaIds.has(item.id)) return;
+          try {
+            const mediaRef = doc(dbRef, 'couples', 'jp_zea_vault', 'photos', item.id);
+            await setDoc(mediaRef, { id: item.id, dataUrl: item.dataUrl, updatedAt: Date.now() });
+            this.markMediaUploaded(item.id);
+          } catch (e) {
+            console.warn('[FirebaseSync] Split media upload failed:', item.id, e);
+          }
+        })
+      );
+    }
   }
 
   private async sanitizeSnapshotForFirestore(snapshot: BackupSnapshot): Promise<BackupSnapshot> {
@@ -742,9 +801,9 @@ class FirebaseSyncManager {
       const snapshot = DB.createSnapshot();
       const cloned = await this.sanitizeSnapshotForFirestore(snapshot);
 
-      // (2026-07-13) Single atomic write for entire journal; background media uploads follow
+      // (2026-07-13) Await new split photos BEFORE vault write so live onSnapshot sees HD media
+      await this.flushPendingMediaUploadsNow();
       await setDoc(docRef, { ...cloned, updatedAt: Date.now() }, { merge: true });
-      this.flushPendingMediaUploadsInBackground();
 
       // (2026-07-13) Isolate daily_backups write so vault sync never fails on backup error
       try {

@@ -57,7 +57,7 @@ const DEFAULT_POLAROIDS: PolaroidPhoto[] = [
   },
 ];
 
-// (2026-07-13) Optimize image compression to ~50KB; was 1600px at 0.88 quality
+// (2026-07-13) Keep crisp 1400px 0.88 HD polaroid quality; was 1200px at 0.74
 function compressImageFile(file: File): Promise<string> {
   return new Promise((resolve) => {
     const reader = new FileReader();
@@ -70,7 +70,7 @@ function compressImageFile(file: File): Promise<string> {
       const img = new Image();
       img.onload = () => {
         try {
-          const MAX_DIM = 1200;
+          const MAX_DIM = 1400;
           let { width, height } = img;
           if (width > MAX_DIM || height > MAX_DIM) {
             if (width > height) {
@@ -89,8 +89,10 @@ function compressImageFile(file: File): Promise<string> {
             resolve(rawData);
             return;
           }
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
           ctx.drawImage(img, 0, 0, width, height);
-          resolve(canvas.toDataURL('image/jpeg', 0.74));
+          resolve(canvas.toDataURL('image/jpeg', 0.88));
         } catch {
           resolve(rawData);
         }

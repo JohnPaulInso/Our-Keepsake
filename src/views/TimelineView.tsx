@@ -109,26 +109,19 @@ const ReliableTimelineMedia: React.FC<{
       setResolvedUrl(photo.url);
       return;
     }
-    let active = true;
-    syncManager.resolveMediaUrlById(photo.url).then((url) => {
-      if (!active) return;
-      if (url) {
-        setResolvedUrl(url);
-      } else {
-        setFailed(true);
-      }
+    // (2026-07-13) Live onSnapshot watcher upgrades photo to crisp HD automatically
+    return syncManager.watchMediaUrlById(photo.url, (url) => {
+      setResolvedUrl(url);
+      setFailed(false);
     });
-    return () => {
-      active = false;
-    };
   }, [photo.url]);
 
-  // (2026-07-13) Render specific thumbUrl or vintage sample thumbnail; was text box
+  // (2026-07-13) Render clean sample thumbnail while waiting for live HD photo; was blurred
   if (!resolvedUrl || failed) {
     if (photo.thumbUrl) {
       return (
         <img
-          className={`${className} blur-[1px] scale-[1.02]`}
+          className={className}
           alt={photo.caption || fallbackAlt}
           src={photo.thumbUrl}
         />

@@ -97,9 +97,9 @@ export const ImageCropperModal: React.FC<ImageCropperModalProps> = ({
     if (!imgRef.current) return;
     setIsProcessing(true);
     try {
-      // (2026-07-13) Keep cropped polaroid 1200px 0.82 JPEG for reliable cloud sync; was 1600px 0.92
+      // (2026-07-13) Keep cropped polaroid crisp 1400px 0.88 HD; was 1200px 0.82
       const canvas = document.createElement('canvas');
-      const outputSize = 1200;
+      const outputSize = 1400;
       canvas.width = outputSize;
       canvas.height = outputSize;
       const ctx = canvas.getContext('2d');
@@ -122,7 +122,7 @@ export const ImageCropperModal: React.FC<ImageCropperModalProps> = ({
 
         ctx.drawImage(img, drawX, drawY, scaledW, scaledH);
       }
-      const highResDataUrl = canvas.toDataURL('image/jpeg', 0.82);
+      const highResDataUrl = canvas.toDataURL('image/jpeg', 0.88);
       const uploadedUrl = await uploadOptimizedImage(highResDataUrl);
       onComplete(
         uploadedUrl,

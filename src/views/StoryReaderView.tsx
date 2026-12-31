@@ -95,37 +95,32 @@ export const StoryReaderView: React.FC<StoryReaderViewProps> = ({
   const [resolvedPhotoMap, setResolvedPhotoMap] = useState<Record<string, string>>({});
   const [brokenPhotoIds, setBrokenPhotoIds] = useState<Record<string, boolean>>({});
 
+  // (2026-07-13) Live onSnapshot watcher for split_media:// polaroids; was one-shot getDoc
   useEffect(() => {
-    let active = true;
     const unresolved = (memory.photos || []).filter(
       (p) => p.url?.startsWith('split_media://') || p.posterUrl?.startsWith('split_media://')
     );
     if (unresolved.length === 0) return;
-    Promise.all(
-      unresolved.map(async (p) => {
-        const updates: [string, string][] = [];
-        if (p.url?.startsWith('split_media://')) {
-          const r = await syncManager.resolveMediaUrlById(p.url);
-          if (r) updates.push([p.id, r]);
-        }
-        if (p.posterUrl?.startsWith('split_media://')) {
-          const rp = await syncManager.resolveMediaUrlById(p.posterUrl);
-          if (rp) updates.push([`${p.id}_poster`, rp]);
-        }
-        return updates;
-      })
-    ).then((results) => {
-      if (!active) return;
-      const next: Record<string, string> = {};
-      for (const pairs of results) {
-        for (const [k, v] of pairs) next[k] = v;
+    const unsubs: Array<() => void> = [];
+    for (const p of unresolved) {
+      if (p.url?.startsWith('split_media://')) {
+        unsubs.push(
+          syncManager.watchMediaUrlById(p.url, (url) => {
+            setResolvedPhotoMap((prev) => ({ ...prev, [p.id]: url }));
+            setBrokenPhotoIds((prev) => ({ ...prev, [p.id]: false }));
+          })
+        );
       }
-      if (Object.keys(next).length > 0) {
-        setResolvedPhotoMap((prev) => ({ ...prev, ...next }));
+      if (p.posterUrl?.startsWith('split_media://')) {
+        unsubs.push(
+          syncManager.watchMediaUrlById(p.posterUrl, (url) => {
+            setResolvedPhotoMap((prev) => ({ ...prev, [`${p.id}_poster`]: url }));
+          })
+        );
       }
-    });
+    }
     return () => {
-      active = false;
+      unsubs.forEach((u) => u());
     };
   }, [memory.id, memory.photos]);
 
@@ -847,7 +842,7 @@ export const StoryReaderView: React.FC<StoryReaderViewProps> = ({
                       if (photo.thumbUrl) {
                         return (
                           <img
-                            className="w-full h-full object-cover blur-[1px] scale-[1.02]"
+                            className="w-full h-full object-cover"
                             alt={photo.caption}
                             src={photo.thumbUrl}
                           />
